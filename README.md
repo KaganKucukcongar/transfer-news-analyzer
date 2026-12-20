@@ -8,7 +8,7 @@ An advanced, production-ready football transfer news aggregation and analytical 
 
 - **Hybrid Data Harvesting**: Seamlessly blends rapid social pulses (X/Twitter) with vetted sports journalism (Mainstream RSS feeds).
 - **Multi-Tiered X Fallback Pipeline**: 
-  1. `twitterapi.io` *(Primary)*: Premium, login-free, high-stability third-party endpoint.
+  1. Optional advanced search with a server-side API key.
   2. `twikit` *(Secondary)*: Account session-based fallback *(Note: Impacted by X server-side changes since March 2026)*.
   3. `ntscraper` *(Tertiary)*: Free Nitter-instance parsing network.
 - **Automated Transfermarkt Integration**: Dynamically matches and extracts club baselines, market valuations, contract expirations, and age metrics via BeautifulSoup-driven card parsing.
@@ -29,11 +29,13 @@ cd transfer-news-analyzer
 pip install twikit ntscraper google-genai python-dotenv openpyxl feedparser requests beautifulsoup4
 
 ### 3. Environment Configuration
-Create a .env file in the root directory of the project and populate it with your respective keys and credentials (see .env.example for reference):
+Set credentials in your shell or secret manager. Keep keys out of tracked files.
 
+#### Optional X search
 
-####  X / Twitter API Key (Highly Recommended)
-  TWITTERAPI_IO_KEY=your_twitterapi_io_key_here
+Set `X_SEARCH_ORIGIN` to a trusted HTTPS origin (no path) and `X_SEARCH_KEY` to its own key. The service must accept `X-API-Key` at `/twitter/tweet/advanced_search` and return `tweets`, `has_next_page` and `next_cursor`. Each page may be billable. A partial configuration skips API search.
+
+Unset both variables to restore the previous selection. The legacy `TWITTERAPI_IO_KEY` only targets the discontinued service. With no search key the analyzer starts with twikit. RSS runs independently.
 
 #### X Account Credentials (Used for twikit fallback layer)
   TWITTER_USERNAME=your_x_username
