@@ -6,7 +6,8 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -27,24 +28,37 @@ TWITTER_EMAIL = os.getenv("TWITTER_EMAIL")
 TWITTER_PASSWORD = os.getenv("TWITTER_PASSWORD")
 TWIKIT_COOKIES_FILE = os.getenv("TWIKIT_COOKIES_FILE", "twikit_cookies.json")
 
-# twitterapi.io: Paid but highly economical (~$0.15/1000 tweets), reliable
-# third-party X/Twitter API. Used as the primary X source while twikit is broken
-# (since March 2026). It is an independent service with no official connection to X Corp:
-# https://twitterapi.io
 TWITTERAPI_IO_KEY = os.getenv("TWITTERAPI_IO_KEY")
 TWITTERAPI_IO_BASE = "https://api.twitterapi.io"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
 
-if TWITTERAPI_IO_KEY:
-    logger.info("[X] twitterapi.io API key found, the X side will use this as primary.")
+
+def _search_config():
+    origin = os.getenv("X_SEARCH_ORIGIN")
+    key = os.getenv("X_SEARCH_KEY")
+    if origin is None and key is None:
+        return (TWITTERAPI_IO_BASE, TWITTERAPI_IO_KEY) if TWITTERAPI_IO_KEY else None
+
+    # A partial override must never send the legacy key to another host.
+    try:
+        parts = urlsplit(origin or "")
+        if (parts.scheme == "https" and parts.hostname and parts.username is None
+                and parts.path in ("", "/") and not parts.query and not parts.fragment
+                and not any(c.isspace() or c == "\\" for c in origin)
+                and (parts.port is None or parts.port > 0) and key and key.strip()):
+            return f"https://{parts.netloc}", key.strip()
+    except ValueError:
+        pass
+    logger.warning("[X] Invalid search origin or missing key. Skipping API search.")
+    return None
+
+
+if _search_config():
+    logger.info("[X] Using advanced search as primary source.")
 elif not (TWITTER_USERNAME and TWITTER_EMAIL and TWITTER_PASSWORD):
-    logger.warning(
-        "X login credentials for twikit are missing (.env) and TWITTERAPI_IO_KEY is "
-        "not defined. The X side will only work with the ntscraper/Nitter fallback "
-        "(unstable). The RSS source is not affected by this."
-    )
+    logger.warning("[X] No API search or twikit login configured. Only Nitter available for X.")
 if not GEMINI_API_KEY:
     logger.warning("GEMINI_API_KEY not found. Please check your .env file.")
 
@@ -103,10 +117,13 @@ class NewsItem:
     source_name: str       # like "@username" or "BBC Sport Football"
     text: str
     published_at: datetime
+    url: str = ""
+    engagement: int = 0
+
+
 # ---------------------------------------------------------------------------
-# 1) X / TWITTER SCRAPING (twitterapi.io -> twikit -> ntscraper fallback)
+# 1) X / TWITTER SCRAPING (advanced search -> twikit -> ntscraper fallback)
 # ---------------------------------------------------------------------------
-from typing import List
 def _matches_keywords(text: str, keywords: list[str]) -> bool:
     lowered = text.lower()
     return any(kw.lower() in lowered for kw in keywords)
@@ -116,23 +133,22 @@ def _get_tweets_twitterapi_io(
         player_name: str, limit: int, keywords: list[str], start_time: datetime
 ) -> List[NewsItem]:
     """
-    Primary method: twitterapi.io (paid, low-cost third-party API).
-    Does not require login, only an API key. Most stable option since twikit breakage.
-    Documentation: https://docs.twitterapi.io
-
-    Includes exponential backoff handling for 429 (Too Many Requests) errors
-    to prevent premature fallback to twikit/ntscraper on transient rate limits.
+    Search the configured endpoint, backing off on transient rate limits.
     """
     import requests
 
-    if not TWITTERAPI_IO_KEY:
-        raise EnvironmentError("TWITTERAPI_IO_KEY is not defined.")
+    config = _search_config()
+    if not config:
+        raise EnvironmentError("No search endpoint configured.")
+    origin, key = config
 
     keyword_clause = " OR ".join(f'"{kw}"' for kw in keywords)
     since_unix = int(start_time.timestamp())
     query = f'"{player_name}" ({keyword_clause}) -filter:replies lang:en since_time:{since_unix}'
 
-    headers = {"X-API-Key": TWITTERAPI_IO_KEY}
+    headers = {"X-API-Key": key}
+    seen_ids = set()
+    seen_cursors = set()
     results: List[NewsItem] = []
     cursor = None
 
@@ -147,9 +163,10 @@ def _get_tweets_twitterapi_io(
         resp = None
         for attempt in range(max_retries):
             resp = requests.get(
-                f"{TWITTERAPI_IO_BASE}/twitter/tweet/advanced_search",
+                f"{origin}/twitter/tweet/advanced_search",
                 headers=headers,
                 params=params,
+                allow_redirects=False,
                 timeout=20,
             )
             if resp.status_code != 429:
@@ -157,15 +174,21 @@ def _get_tweets_twitterapi_io(
 
             wait = base_delay * (2 ** attempt)
             logger.warning(
-                f"[twitterapi.io] Received 429 (Attempt {attempt + 1}/{max_retries}), "
+                f"[X search] Received 429 (Attempt {attempt + 1}/{max_retries}), "
                 f"retrying in {wait}s..."
             )
             time.sleep(wait)
         else:
-            logger.error(f"[twitterapi.io] Still receiving 429 after {max_retries} attempts.")
+            logger.error(f"[X search] Still receiving 429 after {max_retries} attempts.")
 
+        if resp.status_code == 410:
+            raise RuntimeError("Search service discontinued (410)")
+        if 300 <= resp.status_code < 400:
+            raise RuntimeError("Search redirect refused")
         resp.raise_for_status()
         data = resp.json()
+        if data.get("status") == "error":
+            raise RuntimeError("Search request rejected")
 
         tweets = data.get("tweets", [])
         if not tweets:
@@ -187,6 +210,12 @@ def _get_tweets_twitterapi_io(
             if created_at < start_time:
                 continue
 
+            tweet_id = t.get("id")
+            if tweet_id:
+                if tweet_id in seen_ids:
+                    continue
+                seen_ids.add(tweet_id)
+
             author = t.get("author", {}) or {}
             results.append(
                 NewsItem(
@@ -202,8 +231,10 @@ def _get_tweets_twitterapi_io(
                 break
 
         cursor = data.get("next_cursor")
-        if not cursor or not data.get("has_next_page", False):
+        if (len(results) >= limit or not data.get("has_next_page")
+                or not cursor or cursor in seen_cursors):
             break
+        seen_cursors.add(cursor)
 
         # Slower pagination reduces potential rate limit thresholds
         time.sleep(1)
@@ -318,7 +349,7 @@ def get_tweets(
 ) -> List[NewsItem]:
     """
     Executes the X/Twitter fallback pipeline:
-      1) twitterapi.io (Paid but reliable, evaluated if TWITTERAPI_IO_KEY exists)
+      1) Advanced search (when configured)
       2) twikit (Free, requires authentication, server-side breakage reported)
       3) ntscraper/Nitter (Free, anonymous, volatile structure)
     Returns an empty list if all backends fail. RSS runs independently.
@@ -326,16 +357,16 @@ def get_tweets(
     keywords = keywords or DEFAULT_KEYWORDS
     start_time = datetime.now(timezone.utc) - timedelta(hours=hours_back)
 
-    if TWITTERAPI_IO_KEY:
+    if _search_config():
         try:
-            logger.info(f"[twitterapi.io] Searching tweets for '{player_name}'...")
+            logger.info(f"[X search] Searching tweets for '{player_name}'...")
             results = _get_tweets_twitterapi_io(player_name, limit, keywords, start_time)
             if results:
-                logger.info(f"[twitterapi.io] Found {len(results)} tweets.")
+                logger.info(f"[X search] Found {len(results)} tweets.")
                 return results
-            logger.warning("[twitterapi.io] Empty result set returned. Triggering twikit fallback.")
+            logger.warning("[X search] Empty result set returned. Triggering twikit fallback.")
         except Exception as e:
-            logger.warning(f"[twitterapi.io] Request failed ({e}). Falling back to twikit.")
+            logger.warning("[X search] Request failed (%s). Falling back to twikit.", type(e).__name__)
 
     try:
         logger.info(f"[twikit] Searching tweets for '{player_name}'...")
